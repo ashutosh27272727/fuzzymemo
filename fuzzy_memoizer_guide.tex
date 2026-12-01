@@ -1,0 +1,190 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=0.9in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{hyperref}
+
+\definecolor{codebg}{RGB}{246,248,250}
+\definecolor{codeframe}{RGB}{210,215,220}
+\definecolor{accent}{RGB}{25,75,140}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=accent,
+    urlcolor=accent
+}
+
+\lstset{
+    language=Python,
+    backgroundcolor=\color{codebg},
+    frame=single,
+    rulecolor=\color{codeframe},
+    basicstyle=\ttfamily\small,
+    keywordstyle=\color{accent}\bfseries,
+    commentstyle=\color{gray}\itshape,
+    stringstyle=\color{teal},
+    breaklines=true,
+    showstringspaces=false,
+    tabsize=4
+}
+
+\title{\textbf{fuzzymemo v1.0.0}\\[0.3em]
+\large Adaptive 4-Layer Numeric Accelerator, Load-Shedding Governor, and Production Guide}
+\author{Ashutosh}
+\date{December 2026}
+
+\begin{document}
+\sloppy
+\maketitle
+
+\begin{abstract}
+Standard Python memoization (\texttt{functools.lru\_cache}) fails on continuous floating-point streams because minor sensor or market noise produces near-zero hit rates. Meanwhile, OS-level CPU throttling freezes or stalls overloaded VMs rather than degrading gracefully. \texttt{fuzzymemo} v1.0.0 solves both problems through a self-calibrating, 4-layer architecture combining quantized axial interpolation, runtime Numba JIT superoptimization, adaptive chaos bypass, live drift auditing, cancellation-safe async singleflight coalescing, and a thread-safe background CPU/RAM pressure governor with Prometheus observability.
+\end{abstract}
+
+\tableofcontents
+\vspace{1em}
+
+\section{The 4-Layer Architecture (\texttt{@auto\_turbo})}
+
+\texttt{fuzzymemo} wraps numeric Python kernels in four coordinated runtime layers:
+
+\begin{enumerate}
+    \item \textbf{Layer 1 --- Adaptive Auto-Router (\texttt{turbo.py}):} Profiles your CPU at startup (\texttt{\_lazy\_init}) to compare the compiled kernel latency against a realistic warm cache hit. If the kernel is already faster than $1.15\times$ the lookup cost, it locks into \texttt{BYPASS} mode (zero lookup tax, zero approximation error, even during CPU/RAM pressure). When caching wins, it tracks sliding-window hit rates---automatically bypassing random ``chaos storms'' and probing back to \texttt{CACHED} when inputs re-cluster.
+    \item \textbf{Layer 2 --- Fuzzy Memoizer v4 (\texttt{core.py}):} Dynamically compiles a fast-path wrapper at decoration time preserving keyword and default arguments, enforces an $O(1)$ bounded LRU+TTL cap, guards against \texttt{NaN}/\texttt{Inf}/scaling overflow, and performs non-mutating \textbf{axial linear interpolation} ($D+1$ neighbor lookups) to cut quantization error by over two orders of magnitude.
+    \item \textbf{Layer 3 --- Micro-Superoptimizer (\texttt{superopt.py}):} Races pure Python against compiled Numba \texttt{@njit} variants (\texttt{njit\_strict}, \texttt{njit\_fastmath}, and \texttt{njit\_fastmath\_np}) using median batch timings, validates numerical accuracy across scalar and compound/array returns against the Python baseline, and locks in the fastest binary. Falls back cleanly to pure Python when Numba is absent.
+    \item \textbf{Layer 4 --- Background CPU \& RAM Pressure Governor (\texttt{governor.py}):} Runs in an optional thread-safe daemon thread (zero hot-path syscalls), polling host utilization via throttled \texttt{psutil} or \texttt{os.getloadavg()} with hysteresis to prevent state flapping:
+    \begin{itemize}
+        \item \texttt{NORMAL} ($<70\%$ CPU): Tight tolerances with axial linear interpolation.
+        \item \texttt{ELEVATED} ($70\%\text{--}85\%$ CPU): Switches to flat nearest-bucket lookups ($1$ lookup vs.\ $D+1$).
+        \item \texttt{CRITICAL} ($\ge 85\%$ CPU, Brownout): Widens tolerances by \texttt{critical\_tolerance\_mult} (default $3\times$) and doubles TTL to drive hit rates toward $99\%+$ and shed compute before the VM stalls.
+        \item \texttt{RECOVERY} ($\le 60\%$ CPU): Restores full precision automatically.
+    \end{itemize}
+\end{enumerate}
+
+\section{Production Features \& v1.0.0 Hardening}
+
+\subsection{Live Drift Auditing (Self-Healing Accuracy)}
+When \texttt{drift\_sample\_rate > 0}, \texttt{@auto\_turbo} shadow-evaluates 1 out of every $N$ cached calls against the exact kernel. If live approximation error exceeds \texttt{max\_error}, it automatically halves all fuzzy tolerances ($0.5\times$, bounded by a safe floor) and rebuilds the cache tiers while keeping sliding-window and Prometheus counters consistent.
+
+\subsection{Native \texttt{async}/\texttt{await} with Cancellation-Safe Singleflight}
+For \texttt{async def} coroutines (WebSocket feeds, FastAPI endpoints), \texttt{fuzzymemo} v1.0.0 provides an \texttt{OrderedDict} LRU+TTL cache with nearest-bucket keying, arity validation, drift auditing, chaos bypass, and isolated \texttt{asyncio.Task} singleflight coalescing via \texttt{asyncio.shield} so cancelling one caller does not abort coalesced waiters.
+
+\subsection{RAM Pressure Shedding \& Multi-Process Shared VM State}
+\begin{itemize}
+    \item \textbf{RAM Governor:} When host memory crosses \texttt{ram\_critical\_pct} (default $85\%$), the governor clears all non-compact tiers and routes traffic to a compact \texttt{min(maxsize, max(1, maxsize // 4))} tier to prevent OOM kills.
+    \item \textbf{Shared VM Signal:} Passing \texttt{shared\_state\_path} (e.g., \texttt{/tmp/fuzzymemo\_pressure.state}) writes atomic JSON state so multiple independent Python services on the same VM coordinate \texttt{CRITICAL} CPU and RAM pressure without self-latching once recovered.
+\end{itemize}
+
+\subsection{Observability (Prometheus \& Structured JSON)}
+Every \texttt{@auto\_turbo}-decorated function exposes two zero-dependency telemetry methods (plus \texttt{ParamSpec}/\texttt{Protocol} PEP~561 type definitions):
+\begin{itemize}
+    \item \texttt{fn.prometheus\_metrics(name)} --- Standard Prometheus text exposition with \texttt{\# HELP}/\texttt{\# TYPE} headers for all 13 metrics and monotonic \texttt{*\_total} counters.
+    \item \texttt{fn.json\_status(event, name)} --- Single-line RFC~8259 JSON (\texttt{allow\_nan=False}) for incident logs and alerting pipelines.
+\end{itemize}
+
+\section{Verified Benchmark Results}
+
+All benchmarks were executed on an 8-logical-CPU Windows 11 machine running Python 3.11.9 with Numba 0.68.1 and \texttt{psutil} 7.2.2 installed (29/29 unit tests passing).
+
+\subsection{3-Regime Stress Test (400-Step Kernel, 30,000 Ticks)}
+Input stream: 10,000 clustered ticks $\rightarrow$ 10,000 random chaos ticks $\rightarrow$ 10,000 recovery ticks. Auto-calibration measured \texttt{kernel=8.64\,$\mu$s} vs.\ \texttt{cache\_hit=4.56\,$\mu$s} (\texttt{cache\_worthwhile=True}).
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Engine} & \textbf{Runtime} & \textbf{Speedup} & \textbf{Evictions} & \textbf{Avg Error} \\
+\midrule
+1. Blind Python & 3.4280s & 1.0$\times$ & --- & 0.000000 \\
+2. Fuzzy v4 Alone & 5.0149s & 0.7$\times$ & 36,807 & 0.000001 \\
+3. Pure JIT Only (\texttt{njit\_strict}) & 0.3429s & 10.0$\times$ & --- & 0.000000 \\
+\textbf{4. \texttt{@auto\_turbo} (Stacked)} & \textbf{0.3706s} & \textbf{9.2$\times$} & \textbf{4,807} & \textbf{0.000000} \\
+\bottomrule
+\end{tabular}
+\caption{3-Regime comparison showing \texttt{@auto\_turbo} bypassing 8,000 chaos ticks with 89.9\% hit rate.}
+\end{table}
+
+\subsection{Live Multi-Workload Suite}
+
+\begin{table}[h]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrl}
+\toprule
+\textbf{Workload} & \textbf{Blind} & \textbf{\texttt{@auto\_turbo}} & \textbf{Speedup} & \textbf{Auto-Calibrated Strategy} \\
+\midrule
+Live BTC/USDT (129 ticks) & 44.68 ms & 4.08 ms & \textbf{11.0$\times$} & \texttt{njit\_fastmath} + Fuzzy v4 (\texttt{CACHED}, Avg Err \$0.00113) \\
+Robotics 3D IK (20k frames) & 1.4376 s & 0.0996 s & \textbf{14.4$\times$} & \texttt{njit\_strict} (\texttt{BYPASS}) \\
+Geo-Delivery API (20k reqs) & 1.1835 s & 0.1141 s & \textbf{10.4$\times$} & \texttt{njit\_fastmath\_np} (\texttt{BYPASS}) \\
+Trivial Formula (20k calls) & 0.0040 s & 0.0324 s & 0.1$\times$ & \texttt{python} (\texttt{BYPASS} guard) \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Hardware-adaptive strategy selection across four live and synthetic workloads.}
+\end{table}
+
+\subsection{v1.0.0 Production Feature Verification}
+
+\begin{table}[h]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{ll}
+\toprule
+\textbf{Live Verification Test} & \textbf{Observed Outcome} \\
+\midrule
+Live CPU Spike (\texttt{multiprocessing}, 8 workers) & Caught 100.0\% CPU spike: \texttt{NORMAL $\rightarrow$ ELEVATED $\rightarrow$ CRITICAL $\rightarrow$ ELEVATED $\rightarrow$ NORMAL} \\
+Live Drift Auditing (120 calls, \texttt{max\_error=0.25}) & 24 samples, 0.3662 max err $\rightarrow$ 3 auto-tightens ($0.5\times$ each) \\
+Async Singleflight (400 concurrent awaits) & 21.86 ms, hit rate \textbf{90.5\%} (38 runs, 362 coalesced) \\
+Background RAM Governor (45\% $\rightarrow$ 91\% RAM) & Switched to compact tier (\texttt{maxsize}: 256 $\rightarrow$ 64) \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Verification of Layer 4 load-shedding, self-healing accuracy, and async concurrency.}
+\end{table}
+
+\section{Quickstart \& Production Usage}
+
+\subsection{Installation}
+\begin{lstlisting}[language=bash]
+# Core zero-dependency package
+pip install fuzzymemo
+
+# With optional Numba JIT superoptimizer and psutil CPU/RAM governor
+pip install "fuzzymemo[jit,monitor]"
+\end{lstlisting}
+
+\subsection{Production Configuration Example}
+\begin{lstlisting}
+import math
+from fuzzymemo import auto_turbo
+
+@auto_turbo(
+    tolerances=(0.25, None, 0.001, 0.005),
+    maxsize=4096,
+    interpolate=True,
+    use_superopt=True,
+    enable_governor=True,
+    background_governor=True,
+    elevated_cpu_pct=70.0,
+    critical_cpu_pct=85.0,
+    ram_critical_pct=85.0,
+    shared_state_path="/tmp/fuzzymemo_pressure.state",
+    drift_sample_rate=500,
+    max_error=0.01,
+)
+def price_option(spot, strike, t_expiry, vol):
+    val = (spot - strike) * 0.01 + vol * math.sqrt(t_expiry)
+    for _ in range(200):
+        val = math.sin(val) + math.cos(val * 0.5)
+    return val
+
+# Export telemetry to Prometheus or structured JSON logs
+print(price_option.prometheus_metrics("price_option"))
+print(price_option.json_status(event="heartbeat"))
+\end{lstlisting}
+
+\end{document}
